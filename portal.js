@@ -42,7 +42,11 @@ function check(records) {
 }
 
 const $ = id => document.getElementById(id);
-let applied, baseline, current;
+let applied, baseline, current, passed;
+const scopes = ['Patching (storage software)', 'Network rules (portal ingress)', 'Access settings (document readers)', 'Encryption (stored documents)', 'Backups (retention and recovery)'];
+const layouts = ['A: VM-hosted store', 'B: Managed store'];
+const prompts = [['why-access', 'Access reasoning'], ['why-network', 'Network reasoning'], ['limit', 'Evidence limit'], ['ai', 'AI assistance']];
+const ownership = [];
 const labels = {
   access: {all: 'Any test account', ...Object.fromEntries(ticket.readerOptions)},
   network: {all: 'Any source', ...Object.fromEntries(ticket.sourceOptions)}
@@ -60,9 +64,9 @@ function showApplied() {
 function reset() {
   applied = {...defaults};
   baseline = current = null;
+  passed = false;
   for (const key of ['access', 'network']) $(key).value = defaults[key];
   showApplied();
-  $('download').disabled = true;
   $('output').hidden = true;
   $('output').textContent = '';
   status('Run the baseline check to begin.');
@@ -80,10 +84,10 @@ function apply(key) {
   }
   applied[key] = next;
   current = null;
+  passed = false;
   showApplied();
-  $('download').disabled = true;
   $('output').hidden = true;
-  status('Setting applied. Run the result check again before downloading evidence.');
+  status('Setting applied. Run the result check again before saving evidence.');
 }
 
 function describe({reachedApp, document}) {
@@ -123,18 +127,81 @@ function run() {
   ].join('\n');
   $('output').textContent = current;
   $('output').hidden = false;
-  $('download').disabled = false;
-  if (results.access && results.network) status('Both checks passed. Download the current result log.', 'pass');
+  passed = results.access && results.network;
+  if (passed) status('Both checks passed. Finish your explanations, then save one PDF.', 'pass');
   else if (!results.network) status('Network Fail: one source should reach the app and one should stop before it. Check N1 and N2.', 'fail');
   else status('Access Fail: both access probes must reach the app, but only the intended reader should get the file. Check A1 and A2.', 'fail');
 }
 
-function saveFile(file, text, type) {
-  const url = URL.createObjectURL(new Blob([text], {type}));
-  const link = document.createElement('a');
-  link.href = url; link.download = file;
-  document.body.append(link); link.click(); link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 3000);
+function node(tag, value = '') {
+  const element = document.createElement(tag);
+  element.textContent = value;
+  return element;
+}
+
+function buildOwnership() {
+  scopes.forEach((scope, i) => {
+    const group = node('fieldset'), grid = node('div');
+    grid.className = 'owner-grid';
+    group.append(node('legend', scope), grid);
+    ownership.push(layouts.map((layout, j) => {
+      const cell = node('div'), label = node('label', layout), select = node('select');
+      const details = node('div'), detailsLabel = node('label', 'Provider’s job and customer’s job'), note = node('textarea');
+      select.id = `owner-${i}-${j}`;
+      label.htmlFor = select.id;
+      note.id = `shared-${i}-${j}`;
+      note.maxLength = 240;
+      detailsLabel.htmlFor = note.id;
+      details.hidden = true;
+      for (const value of ['', 'Provider', 'Customer', 'Shared']) select.add(new Option(value || 'Choose an owner', value));
+      select.addEventListener('change', () => {details.hidden = select.value !== 'Shared';});
+      details.append(detailsLabel, note);
+      cell.append(label, select, details);
+      grid.append(cell);
+      return {select, note};
+    }));
+    $('owners').append(group);
+  });
+}
+
+function printSubmission() {
+  const feedback = $('print-status');
+  if (!current || !passed) {
+    feedback.textContent = 'Run the current result check and get both passes before saving the PDF.';
+    return;
+  }
+  for (const row of ownership) for (const {select, note} of row) {
+    if (!select.value || (select.value === 'Shared' && !note.value.trim())) {
+      feedback.textContent = 'Choose an owner for every cell and describe both jobs for each Shared choice.';
+      (select.value ? note : select).focus();
+      return;
+    }
+  }
+  for (const [id, label] of prompts) if (!$(id).value.trim()) {
+    feedback.textContent = `Complete this field: ${label}.`;
+    $(id).focus();
+    return;
+  }
+
+  const out = $('print-report'), table = node('table'), head = node('thead'), body = node('tbody');
+  const header = node('tr');
+  for (const heading of ['Scoped task', ...layouts]) header.append(node('th', heading));
+  head.append(header);
+  ownership.forEach((cells, i) => {
+    const row = node('tr');
+    row.append(node('th', scopes[i]));
+    for (const {select, note} of cells) row.append(node('td', select.value + (select.value === 'Shared' ? `: ${note.value.trim()}` : '')));
+    body.append(row);
+  });
+  table.append(head, body);
+  out.replaceChildren(node('h1', 'Shared Responsibility | Portal Change Desk'), node('p', ticket.label), node('h2', 'Ownership table | Static review'), table, node('h2', 'Reasoning'));
+  for (const [id, label] of prompts) out.append(node('p', `${label}: ${$(id).value.trim()}`));
+  out.append(node('h2', 'Before and after checks | Local result'), node('pre', current));
+  feedback.textContent = 'Choose Save as PDF, then open the saved file to check every section.';
+  const title = document.title;
+  document.title = 'shared-responsibility';
+  out.hidden = false;
+  try { window.print(); } finally { out.hidden = true; document.title = title; }
 }
 
 $('ticket-label').textContent = ticket.label;
@@ -145,15 +212,6 @@ for (const key of ['access', 'network']) {
 }
 $('reset').addEventListener('click', reset);
 $('run').addEventListener('click', run);
-$('download').addEventListener('click', () => {
-  if (current) saveFile('result-check.log', current, 'text/plain;charset=utf-8');
-});
-$('template').addEventListener('click', () => saveFile('responsibility-table.csv', [
-  'Area (scope),A - VM-hosted store,B - managed store',
-  'Patching (storage software),,',
-  'Network rules (portal ingress),,',
-  'Access settings (document readers),,',
-  'Encryption (stored documents),,',
-  'Backups (retention and recovery),,', ''
-].join('\r\n'), 'text/csv;charset=utf-8'));
+$('print').addEventListener('click', printSubmission);
+buildOwnership();
 reset();
